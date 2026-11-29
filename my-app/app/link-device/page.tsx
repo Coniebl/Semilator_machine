@@ -81,7 +81,7 @@ export default function LinkDeviceScreen() {
         setIsLinking(true);
         localStorage.setItem("linkedSellerId", data.seller_id);
         setTimeout(() => {
-          router.replace(`/pairing`);
+          router.replace(`/`);
         }, 2500);
       }
     };
@@ -108,7 +108,7 @@ export default function LinkDeviceScreen() {
             setIsLinking(true);
             localStorage.setItem("linkedSellerId", seller_id);
             setTimeout(() => {
-              router.replace(`/pairing`);
+              router.replace(`/`);
             }, 2500); // Wait for loading and success animation
           }
         })

@@ -282,8 +282,11 @@ function DashboardContent() {
         setIsStoppedEarly(false);
         setVerification({ vision: 0, sensor3: 0, thermal: 0, final: 0, show: false });
       })
-      .on('broadcast', { event: 'session_ended' }, () => {
-        // Buyer or Seller decided not to buy more, return to the tap-to-start screen
+      .on('broadcast', { event: 'session_ended' }, async () => {
+        // Buyer or Seller decided not to buy more, clean up any remaining pairing session and return to splash
+        if (sellerId) {
+          await supabase.from('pairing_sessions').delete().eq('seller_id', sellerId);
+        }
         router.replace('/');
       })
       .subscribe();
@@ -580,6 +583,15 @@ function DashboardContent() {
     setGates([1, 1]);
     setInFlight([0, 0]);
     setIsStoppedEarly(true);
+
+    // Notify the connected phone immediately that an emergency stop was initiated
+    if (sellerId) {
+      supabase.channel(`machine_setup_${sellerId}`).send({
+        type: 'broadcast',
+        event: 'emergency_stop',
+        payload: { counted },
+      });
+    }
   };
 
   const handleSavePartial = () => {
@@ -621,7 +633,7 @@ function DashboardContent() {
     setInFlight([0, 0]);
   };
 
-  const handleDone = () => {
+  const handleDone = async () => {
     if (isRunning) {
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
@@ -636,6 +648,9 @@ function DashboardContent() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'stop' }),
       }).catch(console.error);
+    }
+    if (sellerId) {
+      await supabase.from('pairing_sessions').delete().eq('seller_id', sellerId);
     }
     // Return to the landing page for the next customer
     router.replace('/');

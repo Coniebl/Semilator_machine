@@ -2,6 +2,7 @@
 import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { supabase } from "@/lib/supabase";
 
 interface FishData {
   id: number;
@@ -70,6 +71,13 @@ export default function BootloadScreen() {
   const [school, setSchool] = useState<FishData[]>([]);
 
   useEffect(() => {
+    // Clean up any leftover pairing_sessions for this machine's seller on boot/return to splash
+    const linkedSellerId = localStorage.getItem("linkedSellerId");
+    const isValidUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(linkedSellerId || '');
+    if (linkedSellerId && isValidUUID) {
+      supabase.from('pairing_sessions').delete().eq('seller_id', linkedSellerId).then();
+    }
+
     const newSchool: FishData[] = [];
     // Increased count to 35 for a denser school of fish
     for (let i = 0; i < 35; i++) {

@@ -110,8 +110,8 @@ export default function PairingScreen() {
           .subscribe();
       }
 
-      // Clean up any stale pending sessions for this seller before creating a new one
-      await supabase.from('pairing_sessions').delete().eq('seller_id', storedSellerId).eq('status', 'pending');
+      // Clean up any stale pending or paired sessions for this seller before creating a new one
+      await supabase.from('pairing_sessions').delete().eq('seller_id', storedSellerId);
 
       code = generateCode();
       setPairingCode(code);
@@ -149,13 +149,15 @@ export default function PairingScreen() {
                if (currentBuyerId) {
                    redirecting.current = true;
                    setBuyerId(currentBuyerId);
-                   setTimeout(() => {
+                   setTimeout(async () => {
+                     await supabase.from('pairing_sessions').delete().eq('code', code);
                      router.replace(`/dashboard?sellerId=${storedSellerId}&buyerId=${currentBuyerId}`);
                    }, 2500);
                } else {
                    redirecting.current = true;
                    setBuyerId('guest');
-                   setTimeout(() => {
+                   setTimeout(async () => {
+                     await supabase.from('pairing_sessions').delete().eq('code', code);
                      router.replace(`/dashboard?sellerId=${storedSellerId}&buyerId=guest`);
                    }, 2500);
                }
