@@ -39,7 +39,6 @@
  */
 
 #include <Wire.h>
-#include <Servo.h>
 #include <Adafruit_VL53L0X.h>
 #include <string.h>
 #include <stdlib.h>
@@ -55,9 +54,9 @@
 #define PIN_SERVO_1 9
 #define PIN_SERVO_2 10
 
-// Servo Angles: Adjust if your physical linkage requires inverted angles
-#define SERVO_CLOSED_ANGLE 0   // Bridge intact: Fish slides into BUYER's container
-#define SERVO_OPEN_ANGLE   90  // Trapdoor open: Fish falls into SELLER's return container
+// Servo Angles: Avoid 0°/180° hard mechanical end-stops to prevent buzzing/jitter
+#define SERVO_CLOSED_ANGLE 15   // Bridge intact: Fish slides into BUYER's container
+#define SERVO_OPEN_ANGLE   105  // Trapdoor open: Fish falls into SELLER's return container
 
 // ToF Detection & Auto-Calibration Settings
 #define TOF_DEFAULT_BASELINE_MM  120  // Fallback empty trough distance if calibration fails
@@ -70,11 +69,14 @@
 #define TOF_POLL_INTERVAL_MS 10
 
 // Non-blocking Serial line buffer
-#define SERIAL_BUF_SIZE 64
+#define SERIAL_BUF_SIZE 32
 
 // --- Global Objects & Variables ---
-Adafruit_VL53L0X lox[NUM_TROUGHS];
-Servo servos[NUM_TROUGHS];
+// Single shared Adafruit_VL53L0X instance: both sensors share I2C address 0x29
+// behind the TCA9548A multiplexer, saving ~600 bytes of SRAM on Arduino Uno.
+Adafruit_VL53L0X lox;
+// Note: Servos on D9 (OC1A) and D10 (OC1B) are driven directly by 16-bit Hardware
+// Timer1 Fast PWM (50Hz) instead of Servo.h, eliminating I2C/ISR jitter completely.
 
 bool isCounting = false;
 int targetCount = 0;
@@ -132,12 +134,51 @@ bool tcaSelect(uint8_t channel) {
   return (Wire.endTransmission() == 0);
 }
 
+// --- Hardware Timer1 50Hz Servo PWM (D9 = OC1A, D10 = OC1B) ---
+// Immune to Wire/I2C and IR interrupts (zero jitter!)
+uint16_t angleToTimer1Ticks(int angle) {
+  if (angle < 0) angle = 0;
+  if (angle > 180) angle = 180;
+  // Standard servo pulse: 544us (0 deg) to 2400us (180 deg)
+  // Timer1 prescaler = 8 @ 16MHz => 2 ticks per microsecond (0.5us resolution)
+  uint16_t pulseUs = (uint16_t)(544UL + ((unsigned long)angle * (2400UL - 544UL)) / 180UL);
+  return pulseUs * 2;
+}
+
+void initHardwareServoPwm() {
+  pinMode(PIN_SERVO_1, OUTPUT);  // D9  (OC1A)
+  pinMode(PIN_SERVO_2, OUTPUT);  // D10 (OC1B)
+
+  noInterrupts();
+  TCCR1A = 0;
+  TCCR1B = 0;
+  TCNT1  = 0;
+
+  // TOP = 39999 => 40,000 ticks @ 2MHz = 20,000us (50Hz)
+  ICR1 = 39999;
+
+  // Set safe initial positions (OPEN = Return to Seller) before enabling outputs
+  uint16_t openTicks = angleToTimer1Ticks(SERVO_OPEN_ANGLE);
+  OCR1A = openTicks;
+  OCR1B = openTicks;
+
+  // Fast PWM Mode 14 (WGM13:0 = 1110), Non-inverting on OC1A & OC1B, Prescaler = 8 (CS11)
+  TCCR1A = (1 << COM1A1) | (1 << COM1B1) | (1 << WGM11);
+  TCCR1B = (1 << WGM13)  | (1 << WGM12)  | (1 << CS11);
+  interrupts();
+}
+
 // --- Helper: Set Gate State ---
 void setGate(int troughIndex, bool openState) {
   if (troughIndex < 0 || troughIndex >= NUM_TROUGHS) return;
   gateOpen[troughIndex] = openState;
   int angle = openState ? SERVO_OPEN_ANGLE : SERVO_CLOSED_ANGLE;
-  servos[troughIndex].write(angle);
+  uint16_t ticks = angleToTimer1Ticks(angle);
+  if (troughIndex == 0) {
+    OCR1A = ticks;
+  } else if (troughIndex == 1) {
+    OCR1B = ticks;
+  }
 }
 
 void openAllGates() {
@@ -161,7 +202,7 @@ int16_t readTofDistanceMm(uint8_t idx) {
     return -1;
   }
   VL53L0X_RangingMeasurementData_t measure;
-  lox[idx].rangingTest(&measure, false);
+  lox.rangingTest(&measure, false);
   if (measure.RangeStatus != 4 && measure.RangeMilliMeter > 5 && measure.RangeMilliMeter < 2000) {
     lastTofDistMm[idx] = (int16_t)measure.RangeMilliMeter;
     return lastTofDistMm[idx];
@@ -183,7 +224,7 @@ void initTofSensors() {
 
   for (uint8_t i = 0; i < NUM_TROUGHS; i++) {
     tcaSelect(i);
-    if (lox[i].begin()) {
+    if (lox.begin()) {
       tofDetected[i] = true;
     } else {
       tofDetected[i] = false;
@@ -216,7 +257,7 @@ void calibrateTofBaselines() {
 
     for (uint8_t s = 0; s < TOF_CALIBRATION_SAMPLES; s++) {
       VL53L0X_RangingMeasurementData_t measure;
-      lox[i].rangingTest(&measure, false);
+      lox.rangingTest(&measure, false);
       if (measure.RangeStatus != 4 && measure.RangeMilliMeter > 20 && measure.RangeMilliMeter < 800) {
         sum += measure.RangeMilliMeter;
         validSamples++;
@@ -286,9 +327,8 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(PIN_IR_1), onIr1Fall, FALLING);
   attachInterrupt(digitalPinToInterrupt(PIN_IR_2), onIr2Fall, FALLING);
 
-  // Setup Servos
-  servos[0].attach(PIN_SERVO_1);
-  servos[1].attach(PIN_SERVO_2);
+  // Setup Servos using pure Hardware Timer1 PWM (D9=OC1A, D10=OC1B)
+  initHardwareServoPwm();
 
   // Initialize all gates to OPEN (safety: default return to seller)
   openAllGates();
@@ -399,6 +439,9 @@ void pollSerial() {
 
 // --- Drain Interrupt-Captured IR Events ---
 void drainIrEvents() {
+  // Fast check without disabling interrupts so Servo.h Timer1 PWM stays rock-solid
+  if (irPendingCount[0] == 0 && irPendingCount[1] == 0) return;
+
   uint8_t counts[NUM_TROUGHS];
 
   noInterrupts();
@@ -430,7 +473,7 @@ void pollNextTofSensor() {
 
   tcaSelect(i);
   VL53L0X_RangingMeasurementData_t measure;
-  lox[i].rangingTest(&measure, false);
+  lox.rangingTest(&measure, false);
 
   if (measure.RangeStatus != 4) {
     uint16_t dist = measure.RangeMilliMeter;

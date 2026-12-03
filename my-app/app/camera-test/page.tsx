@@ -58,6 +58,8 @@ export default function CameraTestPage() {
   const [arduinoConnected, setArduinoConnected] = useState<boolean>(false);
   const [sensorDiag, setSensorDiag] = useState<SensorDiagnostics | null>(null);
   const [isSensorBusy, setIsSensorBusy] = useState<boolean>(false);
+  const [canScrollUp, setCanScrollUp] = useState<boolean>(false);
+  const [canScrollDown, setCanScrollDown] = useState<boolean>(false);
 
   // Motion freeze & Exposure state
   const [shutterMode, setShutterMode] = useState<"auto" | "fast_500" | "ultra_1000">("auto");
@@ -379,6 +381,40 @@ export default function CameraTestPage() {
     };
   }, [showSensorTest]);
 
+  useEffect(() => {
+    const el = panelScrollRef.current;
+    if (!el) return;
+
+    el.scrollTop = 0;
+
+    const updateScrollState = () => {
+      setCanScrollUp(el.scrollTop > 4);
+      setCanScrollDown(el.scrollTop + el.clientHeight < el.scrollHeight - 4);
+    };
+
+    updateScrollState();
+    const rafId = requestAnimationFrame(updateScrollState);
+    el.addEventListener("scroll", updateScrollState, { passive: true });
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(updateScrollState);
+      resizeObserver.observe(el);
+    }
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      el.removeEventListener("scroll", updateScrollState);
+      resizeObserver?.disconnect();
+    };
+  }, [showSensorTest, panelScrollRef]);
+
+  const scrollPanelBy = (delta: number) => {
+    const el = panelScrollRef.current;
+    if (!el) return;
+    el.scrollBy({ top: delta, behavior: "smooth" });
+  };
+
   const handlePingArduino = async () => {
     if (isSensorBusy) return;
     setIsSensorBusy(true);
@@ -652,7 +688,7 @@ export default function CameraTestPage() {
       </div>
 
       {/* Main Content: Split Grid */}
-      <div className="flex flex-1 gap-2 overflow-hidden">
+      <div className="flex flex-1 min-h-0 gap-2 overflow-hidden">
         {/* Left Column: Live Video Feed */}
         <div className="flex-1 bg-black rounded-xl overflow-hidden border border-white/10 relative flex items-center justify-center">
           {serviceStatus === "online" ? (
@@ -736,11 +772,15 @@ export default function CameraTestPage() {
         </div>
 
         {/* Right Column: Touch Controls (Camera Dataset OR Hardware Sensor Test) */}
-        <div ref={panelScrollRef} className="w-[325px] flex flex-col gap-1.5 shrink-0 overflow-y-auto touch-scroll">
+        <div className="w-[325px] h-full min-h-0 flex flex-col shrink-0">
+          <div
+            ref={panelScrollRef}
+            className="flex-1 min-h-0 flex flex-col gap-1.5 overflow-y-auto touch-scroll pr-1 pb-3"
+          >
           {showSensorTest ? (
             <>
               {/* Card 1: Pi <-> Arduino Connection */}
-              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10 shrink-0">
                 <div className="flex justify-between items-center mb-1.5">
                   <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">
                     1. Pi ↔ Arduino Link
@@ -793,7 +833,7 @@ export default function CameraTestPage() {
               </div>
 
               {/* Card 2: Servo Trapdoor Gate Controls */}
-              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10 shrink-0">
                 <div className="flex justify-between items-center mb-1.5">
                   <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">
                     2. Servo Gates (D9 & D10)
@@ -876,7 +916,7 @@ export default function CameraTestPage() {
               </div>
 
               {/* Card 3: IR Break-Beam Sensors */}
-              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10 shrink-0">
                 <div className="flex justify-between items-center mb-1.5">
                   <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">
                     3. IR Break-Beam (D2 & D3)
@@ -929,7 +969,7 @@ export default function CameraTestPage() {
               </div>
 
               {/* Card 4: VL53L0X ToF Sensors (via TCA9548A) */}
-              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10 shrink-0">
                 <div className="flex justify-between items-center mb-1.5">
                   <div className="flex items-center gap-1.5">
                     <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">
@@ -992,7 +1032,7 @@ export default function CameraTestPage() {
           ) : (
             <>
               {/* Card 1: Category Selection */}
-          <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+          <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10 shrink-0">
             <h2 className="text-[11px] font-bold text-gray-300 mb-1 uppercase tracking-wider">1. Category / Tag</h2>
             <div className="grid grid-cols-2 gap-1 mb-1.5">
               {categories.map((cat) => (
@@ -1025,7 +1065,7 @@ export default function CameraTestPage() {
           </div>
 
           {/* Card 2: Motion Freeze & Exposure Controls */}
-          <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+          <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10 shrink-0">
             <div className="flex justify-between items-center mb-1">
               <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">2. Motion Freeze (Shutter)</h2>
               <span className="text-[10px] text-cyan-400 font-mono">
@@ -1095,7 +1135,7 @@ export default function CameraTestPage() {
           </div>
 
           {/* Card 3: Short Video Duration Selector */}
-          <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+          <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10 shrink-0">
             <div className="flex justify-between items-center mb-1">
               <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">3. Short Clip Duration</h2>
               <span className="text-[10px] text-amber-400 font-mono">{shortDuration}s clip</span>
@@ -1119,7 +1159,7 @@ export default function CameraTestPage() {
           </div>
 
           {/* Card 4: Video Recording Controls */}
-          <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10 flex flex-col gap-1.5">
+          <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10 flex flex-col gap-1.5 shrink-0">
             <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">4. Record Video</h2>
 
             {recordingActive ? (
@@ -1180,6 +1220,28 @@ export default function CameraTestPage() {
             )}
           </div>
             </>
+          )}
+          </div>
+
+          {(canScrollUp || canScrollDown) && (
+            <div className="grid grid-cols-2 gap-1.5 pt-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => scrollPanelBy(-180)}
+                disabled={!canScrollUp}
+                className="bg-[#3e434a] hover:bg-[#4e555e] disabled:bg-[#2a2d31] disabled:text-gray-500 text-white font-bold py-1.5 rounded-lg text-[11px] border border-white/15 active:scale-95 transition-all"
+              >
+                ▲ Scroll Up
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollPanelBy(180)}
+                disabled={!canScrollDown}
+                className="bg-[#3e434a] hover:bg-[#4e555e] disabled:bg-[#2a2d31] disabled:text-gray-500 text-white font-bold py-1.5 rounded-lg text-[11px] border border-white/15 active:scale-95 transition-all"
+              >
+                ▼ Scroll Down
+              </button>
+            </div>
           )}
         </div>
       </div>
