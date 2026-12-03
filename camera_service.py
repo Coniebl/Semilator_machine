@@ -606,11 +606,39 @@ class ArduinoBridge:
         self.serial_conn = None
         self.is_connected = False
         self.lock = threading.Lock()
+        self.state_lock = threading.Lock()
         self.port_name = None
         self.is_running = True
-        
+        self.connection_error = None
+
+        # Live hardware diagnostics state
+        self.tca_ok = False
+        self.tof_detected = [False, False]
+        self.tof_distance_mm = [None, None]
+        self.tof_baseline_mm = [120, 120]
+        self.ir_blocked = [False, False]
+        self.test_ir_triggers = [0, 0]
+        self.test_tof_triggers = [0, 0]
+        self.last_ir_event_ts = [None, None]
+        self.last_tof_event_ts = [None, None]
+        self.last_pong_ms = None
+        self.last_sensor_update_ts = None
+        self.last_raw_message = ""
+        self.gate_cycle_running = False
+
+        # Synchronization events for request/response commands
+        self._pong_event = threading.Event()
+        self._sensors_event = threading.Event()
+        self._calibrate_event = threading.Event()
+
         # Start connection monitor thread
         threading.Thread(target=self._connection_monitor, daemon=True).start()
+
+    def list_serial_ports(self):
+        if not HAS_SERIAL:
+            return []
+        ports = list(serial.tools.list_ports.comports())
+        return [{"device": p.device, "description": p.description} for p in ports]
 
     def _find_arduino_port(self):
         if not HAS_SERIAL:
@@ -618,30 +646,62 @@ class ArduinoBridge:
         ports = list(serial.tools.list_ports.comports())
         for p in ports:
             # Common Arduino USB identifiers (FTDI, Uno, CH340, CDC ACM)
-            desc = p.description.lower()
-            hwid = p.hwid.lower()
-            if any(k in desc or k in hwid for k in ["arduino", "ch340", "cp210", "ftdi", "usb serial", "acm"]):
+            desc = (p.description or "").lower()
+            hwid = (p.hwid or "").lower()
+            dev = (p.device or "").lower()
+            if any(k in desc or k in hwid or k in dev for k in ["arduino", "ch340", "cp210", "ftdi", "usb serial", "ttyacm", "ttyusb"]):
                 return p.device
         if ports:
             return ports[0].device  # Fallback to first available COM/tty port
         return None
 
+    def _connect_now(self):
+        if not HAS_SERIAL:
+            self.connection_error = "pyserial is not installed on this device"
+            return False
+        port = self._find_arduino_port()
+        if not port:
+            self.connection_error = "No USB serial port detected"
+            return False
+        try:
+            conn = serial.Serial(port, self.baud, timeout=1)
+            time.sleep(1.8)  # Wait for Arduino bootloader DTR reset
+            conn.reset_input_buffer()
+            with self.lock:
+                self.serial_conn = conn
+                self.port_name = port
+                self.is_connected = True
+                self.connection_error = None
+            print(f"[ARDUINO] Successfully connected to Arduino on {port}")
+            threading.Thread(target=self._read_serial_loop, daemon=True).start()
+            # Query initial sensor diagnostics right after connecting
+            self.send_command("SENSORS")
+            return True
+        except Exception as e:
+            self.connection_error = str(e)
+            print(f"[ARDUINO] Connection attempt failed on {port}: {e}")
+            return False
+
+    def reconnect(self):
+        with self.lock:
+            self.is_connected = False
+            if self.serial_conn:
+                try:
+                    self.serial_conn.close()
+                except Exception:
+                    pass
+                self.serial_conn = None
+            self.port_name = None
+        connected = self._connect_now()
+        if connected:
+            time.sleep(0.25)
+            self.request_sensors(timeout=1.5)
+        return self.get_diagnostics(refresh=False)
+
     def _connection_monitor(self):
         while self.is_running:
             if not self.is_connected:
-                port = self._find_arduino_port()
-                if port:
-                    try:
-                        conn = serial.Serial(port, self.baud, timeout=1)
-                        time.sleep(1.8)  # Wait for Arduino bootloader DTR reset
-                        with self.lock:
-                            self.serial_conn = conn
-                            self.port_name = port
-                            self.is_connected = True
-                        print(f"[ARDUINO] Successfully connected to Arduino on {port}")
-                        threading.Thread(target=self._read_serial_loop, daemon=True).start()
-                    except Exception as e:
-                        print(f"[ARDUINO] Connection attempt failed on {port}: {e}")
+                self._connect_now()
             time.sleep(2.5)
 
     def _read_serial_loop(self):
@@ -654,30 +714,143 @@ class ArduinoBridge:
                 print(f"[ARDUINO] Serial read error: {e}")
                 with self.lock:
                     self.is_connected = False
+                    self.connection_error = str(e)
                     if self.serial_conn:
-                        try: self.serial_conn.close()
-                        except: pass
+                        try:
+                            self.serial_conn.close()
+                        except Exception:
+                            pass
                         self.serial_conn = None
                 break
 
     def _handle_serial_message(self, line):
-        # Format examples: "IR 1", "TOF 2 45", "READY", "STATUS ..."
+        # Format examples: "IR 1", "TOF 2 45", "READY", "PONG", "SENSORS ...", "CALIBRATED B1:120 B2:120"
+        with self.state_lock:
+            self.last_raw_message = line
+
         parts = line.split()
         if not parts:
             return
         cmd = parts[0].upper()
+
+        if cmd == "PONG":
+            self._pong_event.set()
+            return
+
+        if cmd == "READY":
+            self.send_command("SENSORS")
+            return
+
         if cmd == "IR" and len(parts) >= 2:
             try:
-                trough_id = int(parts[1]) - 1 # 0-indexed
-                curation.on_hardware_ir_event(trough_id)
+                trough_id = int(parts[1]) - 1  # 0-indexed
+                if 0 <= trough_id < 2:
+                    with self.state_lock:
+                        self.test_ir_triggers[trough_id] += 1
+                        self.last_ir_event_ts[trough_id] = time.time()
+                    curation.on_hardware_ir_event(trough_id)
             except ValueError:
                 pass
-        elif cmd == "TOF" and len(parts) >= 2:
+            return
+
+        if cmd == "TOF" and len(parts) >= 2:
             try:
-                trough_id = int(parts[1]) - 1 # 0-indexed
-                curation.on_hardware_tof_event(trough_id)
+                trough_id = int(parts[1]) - 1  # 0-indexed
+                dist_mm = int(parts[2]) if len(parts) >= 3 else None
+                if 0 <= trough_id < 2:
+                    with self.state_lock:
+                        self.test_tof_triggers[trough_id] += 1
+                        self.last_tof_event_ts[trough_id] = time.time()
+                        if dist_mm is not None:
+                            self.tof_distance_mm[trough_id] = dist_mm
+                            self.tof_detected[trough_id] = True
+                    curation.on_hardware_tof_event(trough_id)
             except ValueError:
                 pass
+            return
+
+        if cmd == "SENSORS":
+            kv = {}
+            for token in parts[1:]:
+                if ":" in token:
+                    k, v = token.split(":", 1)
+                    kv[k.upper()] = v
+            with self.state_lock:
+                if "TCA" in kv:
+                    self.tca_ok = (kv["TCA"] == "1")
+                if "IR1" in kv:
+                    self.ir_blocked[0] = (kv["IR1"] == "1")
+                if "IR2" in kv:
+                    self.ir_blocked[1] = (kv["IR2"] == "1")
+                if "TOF1_OK" in kv:
+                    self.tof_detected[0] = (kv["TOF1_OK"] == "1")
+                if "TOF2_OK" in kv:
+                    self.tof_detected[1] = (kv["TOF2_OK"] == "1")
+                if "TOF1_MM" in kv:
+                    try:
+                        val = int(kv["TOF1_MM"])
+                        self.tof_distance_mm[0] = val if val >= 0 else None
+                    except ValueError:
+                        pass
+                if "TOF2_MM" in kv:
+                    try:
+                        val = int(kv["TOF2_MM"])
+                        self.tof_distance_mm[1] = val if val >= 0 else None
+                    except ValueError:
+                        pass
+                if "TOF1_BASE" in kv:
+                    try:
+                        self.tof_baseline_mm[0] = int(kv["TOF1_BASE"])
+                    except ValueError:
+                        pass
+                if "TOF2_BASE" in kv:
+                    try:
+                        self.tof_baseline_mm[1] = int(kv["TOF2_BASE"])
+                    except ValueError:
+                        pass
+                self.last_sensor_update_ts = time.time()
+
+            # Sync gate state from Arduino into curation engine
+            if "G1" in kv or "G2" in kv:
+                with curation.lock:
+                    if "G1" in kv:
+                        curation.gates[0] = 1 if kv["G1"] == "1" else 0
+                    if "G2" in kv:
+                        curation.gates[1] = 1 if kv["G2"] == "1" else 0
+
+            self._sensors_event.set()
+            return
+
+        if cmd == "CALIBRATED":
+            for token in parts[1:]:
+                if ":" in token:
+                    k, v = token.split(":", 1)
+                    try:
+                        if k.upper() == "B1":
+                            with self.state_lock:
+                                self.tof_baseline_mm[0] = int(v)
+                        elif k.upper() == "B2":
+                            with self.state_lock:
+                                self.tof_baseline_mm[1] = int(v)
+                    except ValueError:
+                        pass
+            self._calibrate_event.set()
+            return
+
+        if cmd == "ACK" and len(parts) >= 4 and parts[1].upper() == "GATE":
+            try:
+                state = 1 if int(parts[3]) == 1 else 0
+                if parts[2].upper() == "ALL":
+                    with curation.lock:
+                        curation.gates = [state, state]
+                else:
+                    idx = int(parts[2]) - 1
+                    if 0 <= idx < 2:
+                        with curation.lock:
+                            curation.gates[idx] = state
+            except ValueError:
+                pass
+            return
 
     def send_command(self, cmd_str):
         with self.lock:
@@ -689,8 +862,83 @@ class ArduinoBridge:
                 except Exception as e:
                     print(f"[ARDUINO] Serial write failed: {e}")
                     self.is_connected = False
+                    self.connection_error = str(e)
                     return False
         return False
+
+    def ping(self, timeout=1.5):
+        if not self.is_connected:
+            return {
+                "success": False,
+                "connected": False,
+                "port": self.port_name,
+                "pong": False,
+                "latency_ms": None,
+                "error": self.connection_error or "Arduino not connected",
+            }
+        self._pong_event.clear()
+        t0 = time.time()
+        sent = self.send_command("PING")
+        if not sent:
+            return {
+                "success": False,
+                "connected": False,
+                "port": self.port_name,
+                "pong": False,
+                "latency_ms": None,
+                "error": "Failed to send PING command",
+            }
+        got_pong = self._pong_event.wait(timeout=timeout)
+        latency = round((time.time() - t0) * 1000.0, 1) if got_pong else None
+        if got_pong:
+            with self.state_lock:
+                self.last_pong_ms = latency
+        return {
+            "success": got_pong,
+            "connected": self.is_connected,
+            "port": self.port_name,
+            "pong": got_pong,
+            "latency_ms": latency,
+            "error": None if got_pong else "Timed out waiting for PONG from Arduino",
+        }
+
+    def request_sensors(self, timeout=1.5):
+        if not self.is_connected:
+            return False
+        self._sensors_event.clear()
+        if not self.send_command("SENSORS"):
+            return False
+        return self._sensors_event.wait(timeout=timeout)
+
+    def calibrate_tof(self, timeout=3.0):
+        if not self.is_connected:
+            return {
+                "success": False,
+                "error": "Arduino not connected",
+                **self.get_diagnostics(refresh=False),
+            }
+        self._calibrate_event.clear()
+        if not self.send_command("CALIBRATE"):
+            return {
+                "success": False,
+                "error": "Failed to send CALIBRATE command",
+                **self.get_diagnostics(refresh=False),
+            }
+        ok = self._calibrate_event.wait(timeout=timeout)
+        self.request_sensors(timeout=1.2)
+        return {
+            "success": ok,
+            "error": None if ok else "Calibration timed out",
+            **self.get_diagnostics(refresh=False),
+        }
+
+    def reset_test_counters(self):
+        with self.state_lock:
+            self.test_ir_triggers = [0, 0]
+            self.test_tof_triggers = [0, 0]
+            self.last_ir_event_ts = [None, None]
+            self.last_tof_event_ts = [None, None]
+        return self.get_diagnostics(refresh=False)
 
     def start_counting(self, target):
         return self.send_command(f"START {target}")
@@ -701,6 +949,94 @@ class ArduinoBridge:
     def set_gate(self, trough_id, state):
         # 0 = CLOSED (Buyer), 1 = OPEN (Seller)
         return self.send_command(f"GATE {trough_id + 1} {state}")
+
+    def set_all_gates(self, state):
+        return self.send_command(f"GATE ALL {state}")
+
+    def test_gate_cycle(self):
+        if not self.is_connected:
+            return {"success": False, "error": "Arduino not connected", "gates": list(curation.gates)}
+        if self.gate_cycle_running:
+            return {"success": True, "message": "Gate cycle already running", "gates": list(curation.gates)}
+
+        def _cycle():
+            self.gate_cycle_running = True
+            try:
+                for state in (0, 1, 0, 1):
+                    with curation.lock:
+                        curation.gates = [state, state]
+                    self.set_all_gates(state)
+                    curation._broadcast()
+                    time.sleep(0.75)
+            finally:
+                self.gate_cycle_running = False
+
+        threading.Thread(target=_cycle, daemon=True).start()
+        return {"success": True, "message": "Gate cycle started (Close -> Open -> Close -> Open)", "gates": list(curation.gates)}
+
+    def get_diagnostics(self, refresh=False):
+        if refresh and self.is_connected:
+            self.request_sensors(timeout=1.2)
+        now = time.time()
+        with self.state_lock:
+            ir_recent = [
+                (ts is not None and (now - ts) < 1.2)
+                for ts in self.last_ir_event_ts
+            ]
+            tof_recent = [
+                (ts is not None and (now - ts) < 1.2)
+                for ts in self.last_tof_event_ts
+            ]
+            return {
+                "connected": self.is_connected,
+                "port": self.port_name,
+                "baud": self.baud,
+                "has_pyserial": HAS_SERIAL,
+                "connection_error": self.connection_error,
+                "available_ports": self.list_serial_ports(),
+                "last_pong_ms": self.last_pong_ms,
+                "last_sensor_update_ts": self.last_sensor_update_ts,
+                "last_raw_message": self.last_raw_message,
+                "tca_ok": self.tca_ok,
+                "gates": list(curation.gates),
+                "gate_cycle_running": self.gate_cycle_running,
+                "ir": [
+                    {
+                        "trough": 1,
+                        "pin": "D2",
+                        "blocked": self.ir_blocked[0],
+                        "recent_trigger": ir_recent[0],
+                        "triggers": self.test_ir_triggers[0],
+                    },
+                    {
+                        "trough": 2,
+                        "pin": "D3",
+                        "blocked": self.ir_blocked[1],
+                        "recent_trigger": ir_recent[1],
+                        "triggers": self.test_ir_triggers[1],
+                    },
+                ],
+                "tof": [
+                    {
+                        "trough": 1,
+                        "channel": 0,
+                        "detected": self.tof_detected[0],
+                        "distance_mm": self.tof_distance_mm[0],
+                        "baseline_mm": self.tof_baseline_mm[0],
+                        "recent_trigger": tof_recent[0],
+                        "triggers": self.test_tof_triggers[0],
+                    },
+                    {
+                        "trough": 2,
+                        "channel": 1,
+                        "detected": self.tof_detected[1],
+                        "distance_mm": self.tof_distance_mm[1],
+                        "baseline_mm": self.tof_baseline_mm[1],
+                        "recent_trigger": tof_recent[1],
+                        "triggers": self.test_tof_triggers[1],
+                    },
+                ],
+            }
 
 arduino = ArduinoBridge()
 
@@ -755,7 +1091,7 @@ class CurationEngine:
 
     def get_state(self):
         with self.lock:
-            mode = "hardware" if arduino.is_connected else "simulated"
+            mode = "hardware" if arduino.is_connected else "disconnected"
             return {
                 "is_counting": self.is_counting,
                 "target": self.target,
@@ -766,22 +1102,31 @@ class CurationEngine:
                 "gates": list(self.gates),
                 "in_flight": list(self.in_flight),
                 "mode": mode,
-                "arduino_connected": arduino.is_connected
+                "arduino_connected": arduino.is_connected,
+                "arduino_port": arduino.port_name
             }
 
     def compute_consensus(self):
-        counts = [self.vision_count, self.tof_count, self.ir_count]
-        freq = {}
-        for c in counts:
-            freq[c] = freq.get(c, 0) + 1
-        
-        # 2-out-of-3 majority consensus
-        for val, count in freq.items():
-            if count >= 2:
-                return val
-        
-        # If all 3 diverge, take the median
-        return sorted(counts)[1]
+        # If Vision ML counter is active alongside hardware sensors, use 2-out-of-3 consensus
+        if self.vision_count > 0:
+            counts = [self.vision_count, self.tof_count, self.ir_count]
+            freq = {}
+            for c in counts:
+                freq[c] = freq.get(c, 0) + 1
+            for val, count in freq.items():
+                if count >= 2:
+                    return val
+            return sorted(counts)[1]
+
+        # Pure Arduino hardware mode (real ToF + IR sensors)
+        tof_active = any(arduino.tof_detected) or self.tof_count > 0
+        if tof_active:
+            # Fuse ToF and IR counts (rounds half-up so first sensor trigger reflects immediately,
+            # and matching ToF + IR yields the exact count without double counting)
+            return (self.tof_count + self.ir_count + 1) // 2
+
+        # Fallback if only IR break-beam sensors are active
+        return self.ir_count
 
     def evaluate_curation_logic(self):
         """
@@ -849,12 +1194,12 @@ class CurationEngine:
             self.gates = [0, 0]  # Closed to buyer by default
             self.in_flight = [0, 0]
 
-        arduino.start_counting(self.target)
+        if arduino.is_connected:
+            arduino.start_counting(self.target)
+        else:
+            print("[COUNTING] Warning: Session started while Arduino is disconnected (real sensor mode — waiting for Arduino).")
+
         self._broadcast("started")
-
-        if not arduino.is_connected:
-            self.start_simulation()
-
         return self.get_state()
 
     def stop_session(self):
@@ -868,8 +1213,18 @@ class CurationEngine:
         return self.get_state()
 
     # --- Live Hardware Trigger Handlers ---
+    def _check_completion_locked(self):
+        if self.target > 0 and self.final_count >= self.target:
+            self.is_counting = False
+            self.gates = [1, 1]
+            self.in_flight = [0, 0]
+            arduino.stop_counting()
+            return True
+        return False
+
     def on_hardware_vision_event(self, trough_id):
         if not (0 <= trough_id < 2): return
+        completed = False
         with self.lock:
             if not self.is_counting: return
             self.in_flight[trough_id] += 1
@@ -877,39 +1232,33 @@ class CurationEngine:
             if self.gates[trough_id] == 0:
                 self.vision_count += 1
                 self.final_count = self.compute_consensus()
-        self._broadcast()
+                completed = self._check_completion_locked()
+        self._broadcast("completed" if completed else "count_update")
 
     def on_hardware_tof_event(self, trough_id):
         if not (0 <= trough_id < 2): return
+        completed = False
         with self.lock:
             if not self.is_counting: return
+            self.in_flight[trough_id] += 1
+            self.evaluate_curation_logic()
             if self.gates[trough_id] == 0:
                 self.tof_count += 1
                 self.final_count = self.compute_consensus()
-        self._broadcast()
+                completed = self._check_completion_locked()
+        self._broadcast("completed" if completed else "count_update")
 
     def on_hardware_ir_event(self, trough_id):
         if not (0 <= trough_id < 2): return
+        completed = False
         with self.lock:
             if not self.is_counting: return
             self.in_flight[trough_id] = max(0, self.in_flight[trough_id] - 1)
             if self.gates[trough_id] == 0:
                 self.ir_count += 1
                 self.final_count = self.compute_consensus()
-
-            # Check target reached
-            if self.final_count >= self.target:
-                self.is_counting = False
-                self.gates = [1, 1]
-                arduino.stop_counting()
-                completed = True
-            else:
-                completed = False
-
-        if completed:
-            self._broadcast("completed")
-        else:
-            self._broadcast()
+                completed = self._check_completion_locked()
+        self._broadcast("completed" if completed else "count_update")
 
     # --- Simulation Engine (Dual-Mode Fallback) ---
     def start_simulation(self):
@@ -1071,6 +1420,14 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                 self.send_response(503)
                 self.end_headers()
 
+        elif clean_path == "/sensors/status":
+            refresh = ("refresh=1" in self.path) or ("refresh=true" in self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            diag = arduino.get_diagnostics(refresh=refresh)
+            self.wfile.write(json.dumps({"success": True, **diag}).encode("utf-8"))
+
         elif clean_path == "/status":
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1093,7 +1450,9 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
                     "current_video": cam.current_video_file,
                     "total_captured": cam.total_captured,
                     "last_saved": cam.last_saved_file,
-                    "dataset_path": DATASET_ROOT
+                    "dataset_path": DATASET_ROOT,
+                    "arduino_connected": arduino.is_connected,
+                    "arduino_port": arduino.port_name
                 }
             self.wfile.write(json.dumps(cam_data).encode("utf-8"))
 
@@ -1129,16 +1488,101 @@ class CameraHTTPHandler(BaseHTTPRequestHandler):
 
         # 3. Manual Gate Override
         elif clean_path == "/counting/gate":
-            trough = int(payload.get("trough", 1)) - 1
+            trough_raw = payload.get("trough", 1)
             state = int(payload.get("state", 0)) # 0 = Buyer, 1 = Seller
-            if 0 <= trough <= 1:
-                curation.gates[trough] = state
-                arduino.set_gate(trough, state)
+            if str(trough_raw).lower() == "all":
+                with curation.lock:
+                    curation.gates = [state, state]
+                sent = arduino.set_all_gates(state)
                 curation._broadcast()
+            else:
+                trough = int(trough_raw) - 1
+                sent = False
+                if 0 <= trough <= 1:
+                    with curation.lock:
+                        curation.gates[trough] = state
+                    sent = arduino.set_gate(trough, state)
+                    curation._broadcast()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({ "success": True, "gates": curation.gates }).encode("utf-8"))
+            self.wfile.write(json.dumps({
+                "success": True,
+                "sent_to_arduino": sent,
+                "arduino_connected": arduino.is_connected,
+                "gates": list(curation.gates)
+            }).encode("utf-8"))
+
+        # 3b. Sensor Diagnostics & Hardware Test Controls
+        elif clean_path == "/sensors/ping":
+            res = arduino.ping()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(res).encode("utf-8"))
+
+        elif clean_path == "/sensors/calibrate":
+            res = arduino.calibrate_tof()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(res).encode("utf-8"))
+
+        elif clean_path == "/sensors/reconnect":
+            res = arduino.reconnect()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": res["connected"], **res}).encode("utf-8"))
+
+        elif clean_path == "/sensors/reset":
+            res = arduino.reset_test_counters()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": True, **res}).encode("utf-8"))
+
+        elif clean_path == "/sensors/gate":
+            action_mode = payload.get("action")
+            if action_mode == "cycle":
+                res = arduino.test_gate_cycle()
+            else:
+                trough_raw = payload.get("trough", "all")
+                state = 1 if int(payload.get("state", 1)) == 1 else 0
+                if not arduino.is_connected:
+                    res = {
+                        "success": False,
+                        "error": "Arduino not connected",
+                        "gates": list(curation.gates),
+                    }
+                elif str(trough_raw).lower() == "all":
+                    with curation.lock:
+                        curation.gates = [state, state]
+                    ok = arduino.set_all_gates(state)
+                    curation._broadcast()
+                    res = {
+                        "success": ok,
+                        "gates": list(curation.gates),
+                        "error": None if ok else "Failed to send GATE ALL command",
+                    }
+                else:
+                    trough_idx = int(trough_raw) - 1
+                    if 0 <= trough_idx <= 1:
+                        with curation.lock:
+                            curation.gates[trough_idx] = state
+                        ok = arduino.set_gate(trough_idx, state)
+                        curation._broadcast()
+                        res = {
+                            "success": ok,
+                            "gates": list(curation.gates),
+                            "error": None if ok else f"Failed to send GATE {trough_idx + 1} command",
+                        }
+                    else:
+                        res = {"success": False, "error": "Invalid trough index (must be 1, 2, or 'all')"}
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(res).encode("utf-8"))
 
         # 4. Camera Video Recording & Calibration
         elif clean_path == "/record/start":

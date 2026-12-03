@@ -262,9 +262,8 @@ function DashboardContent() {
   const [showGates, setShowGates] = useState(false);
   const [gates, setGates] = useState<number[]>([1, 1]); // 0 = Closed (Buyer), 1 = Open (Seller Return)
   const [inFlight, setInFlight] = useState<number[]>([0, 0]);
-  const [hardwareMode, setHardwareMode] = useState<'hardware' | 'simulated'>('simulated');
+  const [hardwareMode, setHardwareMode] = useState<'hardware' | 'disconnected'>('disconnected');
   const eventSourceRef = useRef<EventSource | null>(null);
-  const fallbackIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const completedRef = useRef(false);
 
   // Listen for realtime setup from the mobile app
@@ -437,7 +436,8 @@ function DashboardContent() {
     let es: EventSource | null = null;
 
     try {
-      es = new EventSource('http://127.0.0.1:5000/counting/stream');
+      const streamHost = typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1';
+      es = new EventSource(`http://${streamHost}:5000/counting/stream`);
       eventSourceRef.current = es;
 
       const handleUpdate = (data: any) => {
@@ -452,7 +452,11 @@ function DashboardContent() {
         setCounted(data.final ?? 0);
         if (Array.isArray(data.gates)) setGates(data.gates);
         if (Array.isArray(data.in_flight)) setInFlight(data.in_flight);
-        if (data.mode) setHardwareMode(data.mode);
+        if (data.mode === 'hardware') {
+          setHardwareMode('hardware');
+        } else {
+          setHardwareMode('disconnected');
+        }
 
         if (data.final >= target && target > 0) {
           if (es) es.close();
@@ -483,75 +487,15 @@ function DashboardContent() {
       };
 
       es.onerror = () => {
-        // Fallback: If hardware service is starting or unreachable, execute resilient client simulation
-        if (es) {
-          es.close();
-          eventSourceRef.current = null;
-        }
-
-        if (!fallbackIntervalRef.current && !completedRef.current) {
-          let currFinal = 0;
-          let currV = 0;
-          let currTof = 0;
-          let currIr = 0;
-
-          setVerification(v => {
-            currFinal = v.final;
-            currV = v.vision;
-            currTof = v.sensor3;
-            currIr = v.thermal;
-            return { ...v, show: true };
-          });
-
-          fallbackIntervalRef.current = setInterval(() => {
-            if (completedRef.current) {
-              if (fallbackIntervalRef.current) {
-                clearInterval(fallbackIntervalRef.current);
-                fallbackIntervalRef.current = null;
-              }
-              return;
-            }
-
-            currV += 1;
-            setTimeout(() => { currTof += 1; }, 70);
-            setTimeout(() => { currIr += 1; }, 140);
-
-            currFinal += 1;
-            setCounted(currFinal);
-            setVerification({
-              vision: currV,
-              sensor3: currTof,
-              thermal: currIr,
-              final: currFinal,
-              show: true,
-            });
-
-            // Simulate trough lane activity
-            const simulatedLanes = [0, 0];
-            simulatedLanes[Math.floor(Math.random() * 2)] = 1;
-            setInFlight(simulatedLanes);
-            setGates(currFinal >= target ? [1, 1] : [0, 0]);
-
-            if (currFinal >= target) {
-              if (fallbackIntervalRef.current) {
-                clearInterval(fallbackIntervalRef.current);
-                fallbackIntervalRef.current = null;
-              }
-              recordCompletedTransaction(target);
-            }
-          }, 320);
-        }
+        // Real-sensor mode: never fake counts; mark disconnected while EventSource auto-retries
+        setHardwareMode('disconnected');
       };
     } catch {
-      // In case EventSource constructor throws in non-browser context
+      setHardwareMode('disconnected');
     }
 
     return () => {
       if (es) es.close();
-      if (fallbackIntervalRef.current) {
-        clearInterval(fallbackIntervalRef.current);
-        fallbackIntervalRef.current = null;
-      }
     };
   }, [isRunning, target, pricePerPiece, buyerId, sellerId, buyerName, fishName, fishImage]);
 
@@ -568,10 +512,6 @@ function DashboardContent() {
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
       eventSourceRef.current = null;
-    }
-    if (fallbackIntervalRef.current) {
-      clearInterval(fallbackIntervalRef.current);
-      fallbackIntervalRef.current = null;
     }
     fetch('/api/counting', {
       method: 'POST',
@@ -613,10 +553,6 @@ function DashboardContent() {
       eventSourceRef.current.close();
       eventSourceRef.current = null;
     }
-    if (fallbackIntervalRef.current) {
-      clearInterval(fallbackIntervalRef.current);
-      fallbackIntervalRef.current = null;
-    }
     fetch('/api/counting', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -638,10 +574,6 @@ function DashboardContent() {
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
         eventSourceRef.current = null;
-      }
-      if (fallbackIntervalRef.current) {
-        clearInterval(fallbackIntervalRef.current);
-        fallbackIntervalRef.current = null;
       }
       fetch('/api/counting', {
         method: 'POST',
@@ -829,7 +761,7 @@ function DashboardContent() {
               <div className="flex flex-row justify-between items-center mb-1">
                 <span className="text-xs font-bold text-white/90">2 TROUGHS & TRAPDOORS</span>
                 <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-black/30 text-white/90">
-                  {hardwareMode === 'hardware' ? '🟢 Arduino Serial' : '🟡 Water-Flow Simulator'}
+                  {hardwareMode === 'hardware' ? '🟢 Arduino Serial (Live Sensors)' : '🔴 Arduino Disconnected'}
                 </span>
               </div>
               <div className="flex flex-row gap-2">

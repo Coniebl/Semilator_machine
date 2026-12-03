@@ -3,6 +3,40 @@ import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useTouchScroll } from "@/lib/useTouchScroll";
 
+interface IrSensorStatus {
+  trough: number;
+  pin: string;
+  blocked: boolean;
+  recent_trigger: boolean;
+  triggers: number;
+}
+
+interface TofSensorStatus {
+  trough: number;
+  channel: number;
+  detected: boolean;
+  distance_mm: number | null;
+  baseline_mm: number;
+  recent_trigger: boolean;
+  triggers: number;
+}
+
+interface SensorDiagnostics {
+  connected: boolean;
+  port: string | null;
+  baud: number;
+  has_pyserial: boolean;
+  connection_error: string | null;
+  available_ports: { device: string; description: string }[];
+  last_pong_ms: number | null;
+  last_raw_message: string;
+  tca_ok: boolean;
+  gates: number[];
+  gate_cycle_running: boolean;
+  ir: IrSensorStatus[];
+  tof: TofSensorStatus[];
+}
+
 export default function CameraTestPage() {
   const router = useRouter();
   const panelScrollRef = useTouchScroll<HTMLDivElement>();
@@ -18,6 +52,12 @@ export default function CameraTestPage() {
   const [isScanningCameras, setIsScanningCameras] = useState<boolean>(false);
   const [isSwitchingCamera, setIsSwitchingCamera] = useState<boolean>(false);
   const [colorSwap, setColorSwap] = useState<boolean>(true);
+
+  // Sensor Test & Hardware Diagnostics state
+  const [showSensorTest, setShowSensorTest] = useState<boolean>(false);
+  const [arduinoConnected, setArduinoConnected] = useState<boolean>(false);
+  const [sensorDiag, setSensorDiag] = useState<SensorDiagnostics | null>(null);
+  const [isSensorBusy, setIsSensorBusy] = useState<boolean>(false);
 
   // Motion freeze & Exposure state
   const [shutterMode, setShutterMode] = useState<"auto" | "fast_500" | "ultra_1000">("auto");
@@ -89,6 +129,7 @@ export default function CameraTestPage() {
           if (data.mode) setCameraMode(data.mode);
           if (Array.isArray(data.cameras) && data.cameras.length > 0) setAvailableCameras(data.cameras);
           if (data.selected_camera) setSelectedCamera(data.selected_camera);
+          if (data.arduino_connected !== undefined) setArduinoConnected(Boolean(data.arduino_connected));
           return true;
         }
       }
@@ -305,6 +346,168 @@ export default function CameraTestPage() {
     }
   };
 
+  const fetchSensorDiagnostics = async (refresh = true) => {
+    try {
+      const res = await fetch(`/api/sensors${refresh ? "?refresh=1" : ""}`, { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        setSensorDiag(data);
+        setArduinoConnected(Boolean(data.connected));
+        return data as SensorDiagnostics;
+      }
+    } catch {}
+    return null;
+  };
+
+  useEffect(() => {
+    if (!showSensorTest) return;
+    let cancelled = false;
+    let timer: NodeJS.Timeout;
+
+    const pollSensors = async () => {
+      if (cancelled) return;
+      await fetchSensorDiagnostics(true);
+      if (!cancelled) {
+        timer = setTimeout(pollSensors, 700);
+      }
+    };
+
+    pollSensors();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [showSensorTest]);
+
+  const handlePingArduino = async () => {
+    if (isSensorBusy) return;
+    setIsSensorBusy(true);
+    try {
+      const res = await fetch("/api/sensors", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "ping" }),
+      });
+      const data = await res.json();
+      if (data.success && data.pong) {
+        showFeedback(`Arduino PONG on ${data.port} (${data.latency_ms} ms)`, "success");
+      } else {
+        showFeedback(data.error || "Arduino did not respond to PING", "error");
+      }
+      await fetchSensorDiagnostics(true);
+    } catch {
+      showFeedback("Failed to ping Arduino", "error");
+    } finally {
+      setIsSensorBusy(false);
+    }
+  };
+
+  const handleReconnectArduino = async () => {
+    if (isSensorBusy) return;
+    setIsSensorBusy(true);
+    try {
+      const res = await fetch("/api/sensors", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reconnect" }),
+      });
+      const data = await res.json();
+      setSensorDiag(data);
+      setArduinoConnected(Boolean(data.connected));
+      if (data.connected) {
+        showFeedback(`Connected to Arduino on ${data.port}`, "success");
+      } else {
+        showFeedback(data.connection_error || "No Arduino found on USB", "error");
+      }
+    } catch {
+      showFeedback("Arduino reconnect failed", "error");
+    } finally {
+      setIsSensorBusy(false);
+    }
+  };
+
+  const handleCalibrateTof = async () => {
+    if (isSensorBusy) return;
+    setIsSensorBusy(true);
+    try {
+      const res = await fetch("/api/sensors", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "calibrate" }),
+      });
+      const data = await res.json();
+      setSensorDiag(data);
+      if (data.success) {
+        const b1 = data.tof?.[0]?.baseline_mm ?? "-";
+        const b2 = data.tof?.[1]?.baseline_mm ?? "-";
+        showFeedback(`ToF calibrated (B1: ${b1}mm, B2: ${b2}mm)`, "success");
+      } else {
+        showFeedback(data.error || "ToF calibration failed", "error");
+      }
+    } catch {
+      showFeedback("ToF calibration error", "error");
+    } finally {
+      setIsSensorBusy(false);
+    }
+  };
+
+  const handleResetSensorCounters = async () => {
+    try {
+      const res = await fetch("/api/sensors", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reset" }),
+      });
+      const data = await res.json();
+      setSensorDiag(data);
+      showFeedback("Sensor test counters reset", "info");
+    } catch {
+      showFeedback("Failed to reset counters", "error");
+    }
+  };
+
+  const handleManualGate = async (trough: 1 | 2 | "all", state: 0 | 1) => {
+    try {
+      const res = await fetch("/api/sensors", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "gate", trough, state }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setSensorDiag((prev) => (prev ? { ...prev, gates: data.gates } : prev));
+        const label = trough === "all" ? "Both Gates" : `Trough ${trough} Gate`;
+        showFeedback(`${label}: ${state === 0 ? "CLOSED (Buyer 0°)" : "OPEN (Return 90°)"}`, "success");
+      } else {
+        showFeedback(data.error || "Gate command failed", "error");
+      }
+    } catch {
+      showFeedback("Gate control error", "error");
+    }
+  };
+
+  const handleGateCycle = async () => {
+    if (isSensorBusy) return;
+    setIsSensorBusy(true);
+    try {
+      const res = await fetch("/api/sensors", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "gate_cycle" }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        showFeedback("Testing gate cycle: Close -> Open -> Close -> Open", "info");
+      } else {
+        showFeedback(data.error || "Gate cycle failed", "error");
+      }
+    } catch {
+      showFeedback("Gate cycle error", "error");
+    } finally {
+      setIsSensorBusy(false);
+    }
+  };
+
   const handleExitKiosk = async () => {
     if (!confirm("Are you sure you want to exit Kiosk mode and return to the Pi desktop?")) return;
     setIsExiting(true);
@@ -405,6 +608,24 @@ export default function CameraTestPage() {
               {isScanningCameras ? "Scanning..." : "Rescan"}
             </button>
           </div>
+
+          {/* Sensor & Gate Hardware Test Toggle Button */}
+          <button
+            onClick={() => setShowSensorTest((prev) => !prev)}
+            className={`font-bold px-2.5 py-1 rounded-lg text-[11px] transition-colors border shadow flex items-center gap-1.5 active:scale-95 ${
+              showSensorTest
+                ? "bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-400"
+                : "bg-[#3e434a] hover:bg-[#4e555e] text-white border-white/20"
+            }`}
+            title="Test Pi-to-Arduino connection, IR, ToF, and Servo Gate mechanisms"
+          >
+            <span
+              className={`inline-block w-2 h-2 rounded-full ${
+                arduinoConnected ? "bg-green-400 animate-pulse" : "bg-red-400"
+              }`}
+            />
+            <span>{showSensorTest ? "Camera Controls" : "Test Sensors"}</span>
+          </button>
 
           {/* Live Color Flip Toggle Button */}
           <button
@@ -514,9 +735,263 @@ export default function CameraTestPage() {
           </div>
         </div>
 
-        {/* Right Column: Touch Controls & Dataset Tagging */}
-        <div ref={panelScrollRef} className="w-[305px] flex flex-col gap-1.5 shrink-0 overflow-y-auto touch-scroll">
-          {/* Card 1: Category Selection */}
+        {/* Right Column: Touch Controls (Camera Dataset OR Hardware Sensor Test) */}
+        <div ref={panelScrollRef} className="w-[325px] flex flex-col gap-1.5 shrink-0 overflow-y-auto touch-scroll">
+          {showSensorTest ? (
+            <>
+              {/* Card 1: Pi <-> Arduino Connection */}
+              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+                <div className="flex justify-between items-center mb-1.5">
+                  <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">
+                    1. Pi ↔ Arduino Link
+                  </h2>
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                      sensorDiag?.connected
+                        ? "bg-green-600/30 text-green-300 border border-green-500/50"
+                        : "bg-red-600/30 text-red-300 border border-red-500/50"
+                    }`}
+                  >
+                    {sensorDiag?.connected ? "CONNECTED" : "DISCONNECTED"}
+                  </span>
+                </div>
+
+                <div className="bg-[#1e2022] rounded-lg px-2 py-1.5 mb-1.5 text-[10px] font-mono text-gray-300 flex flex-col gap-0.5 border border-white/10">
+                  <div className="flex justify-between">
+                    <span className="text-gray-400">Port:</span>
+                    <span className="text-cyan-300">{sensorDiag?.port || "None"}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-gray-400">Ping RTT:</span>
+                    <span className="text-green-300">
+                      {sensorDiag?.last_pong_ms != null ? `${sensorDiag.last_pong_ms} ms` : "Not tested"}
+                    </span>
+                  </div>
+                  {!sensorDiag?.connected && sensorDiag?.connection_error && (
+                    <div className="text-red-400 text-[9px] truncate mt-0.5" title={sensorDiag.connection_error}>
+                      {sensorDiag.connection_error}
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    onClick={handlePingArduino}
+                    disabled={isSensorBusy || !sensorDiag?.connected}
+                    className="bg-cyan-600 hover:bg-cyan-700 disabled:bg-gray-600 disabled:text-gray-400 text-white font-bold py-1.5 rounded-lg text-[11px] active:scale-95 transition-all"
+                  >
+                    Ping Arduino
+                  </button>
+                  <button
+                    onClick={handleReconnectArduino}
+                    disabled={isSensorBusy}
+                    className="bg-[#4a4f57] hover:bg-[#5a606a] disabled:opacity-50 text-white font-bold py-1.5 rounded-lg text-[11px] active:scale-95 transition-all"
+                  >
+                    Reconnect USB
+                  </button>
+                </div>
+              </div>
+
+              {/* Card 2: Servo Trapdoor Gate Controls */}
+              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+                <div className="flex justify-between items-center mb-1.5">
+                  <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">
+                    2. Servo Gates (D9 & D10)
+                  </h2>
+                  <button
+                    onClick={handleGateCycle}
+                    disabled={isSensorBusy || !sensorDiag?.connected || sensorDiag?.gate_cycle_running}
+                    className="bg-amber-600 hover:bg-amber-700 disabled:bg-gray-600 disabled:text-gray-400 text-white font-bold px-2 py-0.5 rounded text-[10px] active:scale-95"
+                  >
+                    {sensorDiag?.gate_cycle_running ? "Cycling..." : "Cycle Test"}
+                  </button>
+                </div>
+
+                <div className="flex flex-col gap-1.5 mb-1.5">
+                  {[0, 1].map((idx) => {
+                    const isOpen = (sensorDiag?.gates?.[idx] ?? 1) === 1;
+                    const troughNum = (idx + 1) as 1 | 2;
+                    return (
+                      <div
+                        key={idx}
+                        className="bg-[#1e2022] rounded-lg p-1.5 border border-white/10 flex flex-col gap-1"
+                      >
+                        <div className="flex justify-between items-center text-[10px]">
+                          <span className="font-bold text-gray-200">
+                            Trough {troughNum} (Pin {idx === 0 ? "D9" : "D10"})
+                          </span>
+                          <span
+                            className={`font-bold px-1.5 py-0.5 rounded text-[9px] ${
+                              isOpen ? "bg-red-600/80 text-white" : "bg-green-600/80 text-white"
+                            }`}
+                          >
+                            {isOpen ? "OPEN • Return (90°)" : "CLOSED • Buyer (0°)"}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1">
+                          <button
+                            onClick={() => handleManualGate(troughNum, 0)}
+                            disabled={!sensorDiag?.connected}
+                            className={`py-1 rounded font-bold text-[10px] active:scale-95 transition-all disabled:opacity-40 ${
+                              !isOpen
+                                ? "bg-green-600 text-white ring-1 ring-white"
+                                : "bg-[#3e434a] hover:bg-green-700 text-gray-200"
+                            }`}
+                          >
+                            Close (Buyer)
+                          </button>
+                          <button
+                            onClick={() => handleManualGate(troughNum, 1)}
+                            disabled={!sensorDiag?.connected}
+                            className={`py-1 rounded font-bold text-[10px] active:scale-95 transition-all disabled:opacity-40 ${
+                              isOpen
+                                ? "bg-red-600 text-white ring-1 ring-white"
+                                : "bg-[#3e434a] hover:bg-red-700 text-gray-200"
+                            }`}
+                          >
+                            Open (Return)
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    onClick={() => handleManualGate("all", 0)}
+                    disabled={!sensorDiag?.connected}
+                    className="bg-green-700 hover:bg-green-600 disabled:bg-gray-600 disabled:text-gray-400 text-white font-bold py-1.5 rounded-lg text-[10px] active:scale-95"
+                  >
+                    Close Both Gates
+                  </button>
+                  <button
+                    onClick={() => handleManualGate("all", 1)}
+                    disabled={!sensorDiag?.connected}
+                    className="bg-red-700 hover:bg-red-600 disabled:bg-gray-600 disabled:text-gray-400 text-white font-bold py-1.5 rounded-lg text-[10px] active:scale-95"
+                  >
+                    Open Both Gates
+                  </button>
+                </div>
+              </div>
+
+              {/* Card 3: IR Break-Beam Sensors */}
+              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+                <div className="flex justify-between items-center mb-1.5">
+                  <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">
+                    3. IR Break-Beam (D2 & D3)
+                  </h2>
+                  <button
+                    onClick={handleResetSensorCounters}
+                    className="bg-[#3e434a] hover:bg-[#4e555e] text-gray-200 font-bold px-2 py-0.5 rounded text-[10px] active:scale-95"
+                  >
+                    Reset Counts
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(sensorDiag?.ir || [
+                    { trough: 1, pin: "D2", blocked: false, recent_trigger: false, triggers: 0 },
+                    { trough: 2, pin: "D3", blocked: false, recent_trigger: false, triggers: 0 },
+                  ]).map((ir) => {
+                    const active = ir.blocked || ir.recent_trigger;
+                    return (
+                      <div
+                        key={ir.trough}
+                        className={`rounded-lg p-1.5 border transition-colors ${
+                          active
+                            ? "bg-amber-600/30 border-amber-400"
+                            : "bg-[#1e2022] border-white/10"
+                        }`}
+                      >
+                        <div className="flex justify-between items-center text-[10px] mb-1">
+                          <span className="font-bold text-gray-200">IR {ir.trough}</span>
+                          <span className="font-mono text-gray-400">{ir.pin}</span>
+                        </div>
+                        <div
+                          className={`text-center font-bold text-[10px] py-0.5 rounded mb-1 ${
+                            ir.blocked
+                              ? "bg-red-600 text-white animate-pulse"
+                              : ir.recent_trigger
+                              ? "bg-amber-500 text-black"
+                              : "bg-green-700/70 text-green-100"
+                          }`}
+                        >
+                          {ir.blocked ? "BLOCKED" : ir.recent_trigger ? "TRIGGERED!" : "CLEAR"}
+                        </div>
+                        <div className="text-center text-[10px] font-mono text-gray-300">
+                          Hits: <strong className="text-yellow-300">{ir.triggers}</strong>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Card 4: VL53L0X ToF Sensors (via TCA9548A) */}
+              <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
+                <div className="flex justify-between items-center mb-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <h2 className="text-[11px] font-bold text-gray-300 uppercase tracking-wider">
+                      4. ToF (VL53L0X)
+                    </h2>
+                    <span
+                      className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                        sensorDiag?.tca_ok
+                          ? "bg-green-600/30 text-green-300 border border-green-500/40"
+                          : "bg-red-600/30 text-red-300 border border-red-500/40"
+                      }`}
+                    >
+                      TCA: {sensorDiag?.tca_ok ? "OK" : "NO"}
+                    </span>
+                  </div>
+                  <button
+                    onClick={handleCalibrateTof}
+                    disabled={isSensorBusy || !sensorDiag?.connected}
+                    className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-600 disabled:text-gray-400 text-white font-bold px-2 py-0.5 rounded text-[10px] active:scale-95"
+                  >
+                    Calibrate
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(sensorDiag?.tof || [
+                    { trough: 1, channel: 0, detected: false, distance_mm: null, baseline_mm: 120, recent_trigger: false, triggers: 0 },
+                    { trough: 2, channel: 1, detected: false, distance_mm: null, baseline_mm: 120, recent_trigger: false, triggers: 0 },
+                  ]).map((tof) => (
+                    <div
+                      key={tof.trough}
+                      className={`rounded-lg p-1.5 border transition-colors ${
+                        tof.recent_trigger
+                          ? "bg-cyan-600/30 border-cyan-400"
+                          : "bg-[#1e2022] border-white/10"
+                      }`}
+                    >
+                      <div className="flex justify-between items-center text-[10px] mb-1">
+                        <span className="font-bold text-gray-200">ToF {tof.trough} (Ch {tof.channel})</span>
+                        <span
+                          className={`text-[9px] font-bold px-1 rounded ${
+                            tof.detected ? "bg-green-600/60 text-green-100" : "bg-red-600/60 text-red-100"
+                          }`}
+                        >
+                          {tof.detected ? "OK" : "OFF"}
+                        </span>
+                      </div>
+                      <div className="text-center font-mono text-sm font-bold text-cyan-300 leading-tight">
+                        {tof.distance_mm != null ? `${tof.distance_mm} mm` : "-- mm"}
+                      </div>
+                      <div className="flex justify-between text-[9px] font-mono text-gray-400 mt-1">
+                        <span>Base:{tof.baseline_mm}</span>
+                        <span>Hits:<strong className="text-yellow-300">{tof.triggers}</strong></span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              {/* Card 1: Category Selection */}
           <div className="bg-[#2d3035] p-2 rounded-xl border border-white/10">
             <h2 className="text-[11px] font-bold text-gray-300 mb-1 uppercase tracking-wider">1. Category / Tag</h2>
             <div className="grid grid-cols-2 gap-1 mb-1.5">
@@ -704,6 +1179,8 @@ export default function CameraTestPage() {
               </div>
             )}
           </div>
+            </>
+          )}
         </div>
       </div>
     </div>
